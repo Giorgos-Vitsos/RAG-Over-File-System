@@ -1,8 +1,9 @@
+import logging
 from pathlib import Path
 
 import pytest
 
-from rag_fs.config import ChunkingConfig, Config, IngestConfig, load_config
+from rag_fs.config import ChunkingConfig, Config, CorpusConfig, IngestConfig, load_config, merge_list
 
 
 # the defaults live in config.py, so Config() works without any yaml file
@@ -172,3 +173,121 @@ def test_chunks_dir(tmp_path):
     yaml_file = tmp_path / "exp.yaml"
     yaml_file.write_text("chunking:\n  chunks_dir: other/chunks\n")
     assert load_config(yaml_file).chunking.chunks_dir == "other/chunks"
+
+
+# --- lists with defaults: a list replaces them, a dict with add/remove changes them (D126) ---
+
+DEFAULTS = ["*.log", "*.tmp", ".env*"]
+
+
+# a plain list replaces the defaults, as before
+def test_merge_list_plain_list_replaces():
+    assert merge_list(DEFAULTS, ["*.dic"], "ignore_globs") == ["*.dic"]
+    assert merge_list(DEFAULTS, [], "ignore_globs") == []
+
+
+# add goes after the defaults, and the order of both is kept
+def test_merge_list_add_keeps_order():
+    result = merge_list(DEFAULTS, {"add": ["*.dic", "*.bak"]}, "ignore_globs")
+    assert result == ["*.log", "*.tmp", ".env*", "*.dic", "*.bak"]
+
+
+# something that is already there (in the defaults or twice in add) goes in once
+def test_merge_list_add_no_duplicates():
+    result = merge_list(DEFAULTS, {"add": ["*.log", "*.dic", "*.dic"]}, "ignore_globs")
+    assert result == ["*.log", "*.tmp", ".env*", "*.dic"]
+
+
+# an empty item, or only spaces, is not added
+def test_merge_list_add_skips_empty():
+    result = merge_list(DEFAULTS, {"add": ["", "   ", "*.dic"]}, "ignore_globs")
+    assert result == ["*.log", "*.tmp", ".env*", "*.dic"]
+
+
+# remove takes a default out and keeps the rest in order
+def test_merge_list_remove():
+    assert merge_list(DEFAULTS, {"remove": ["*.tmp"]}, "ignore_globs") == ["*.log", ".env*"]
+
+
+# removing something that is not there warns but does not stop (after an update a default may be gone)
+def test_merge_list_remove_unknown_warns(caplog):
+    with caplog.at_level(logging.WARNING):
+        result = merge_list(DEFAULTS, {"remove": ["*.lgo"]}, "ignore_globs")
+    assert result == DEFAULTS
+    assert "*.lgo" in caplog.text
+    assert "ignore_globs" in caplog.text
+
+
+# add and remove together
+def test_merge_list_add_and_remove():
+    result = merge_list(DEFAULTS, {"add": ["*.dic"], "remove": ["*.log"]}, "ignore_globs")
+    assert result == ["*.tmp", ".env*", "*.dic"]
+
+
+# the same item in add and in remove is a contradiction
+def test_merge_list_same_item_in_add_and_remove():
+    with pytest.raises(ValueError):
+        merge_list(DEFAULTS, {"add": ["*.dic"], "remove": ["*.dic"]}, "ignore_globs")
+
+
+# any other key is a typo (added, delete), so it must fail
+@pytest.mark.parametrize("value", [{"added": ["*.dic"]}, {"add": ["*.dic"], "delete": ["*.log"]}])
+def test_merge_list_unknown_key(value):
+    with pytest.raises(ValueError):
+        merge_list(DEFAULTS, value, "ignore_globs")
+
+
+# an empty dict, or "add:" left empty in the yaml (None), changes nothing
+@pytest.mark.parametrize("value", [{}, {"add": None}, {"add": None, "remove": None}])
+def test_merge_list_empty_changes_nothing(value):
+    assert merge_list(DEFAULTS, value, "ignore_globs") == DEFAULTS
+
+
+# a single string would be read letter by letter, so only a list or a dict is allowed
+@pytest.mark.parametrize("value", ["*.dic", 5, {"add": "*.dic"}])
+def test_merge_list_wrong_type(value):
+    with pytest.raises(ValueError):
+        merge_list(DEFAULTS, value, "ignore_globs")
+
+
+# the defaults are never changed in place
+def test_merge_list_does_not_change_defaults():
+    defaults = list(DEFAULTS)
+    merge_list(defaults, {"add": ["*.dic"], "remove": ["*.log"]}, "ignore_globs")
+    assert defaults == DEFAULTS
+
+
+# through the yaml: add/remove on ignore_globs and ignore_dirs, the rest of the corpus section as before
+def test_yaml_add_remove_on_ignore_lists(tmp_path):
+    defaults = CorpusConfig()
+    yaml_file = tmp_path / "exp.yaml"
+    yaml_file.write_text(
+        "corpus:\n"
+        "  roots: [\"~/corpus\"]\n"
+        "  ignore_globs:\n    add: ['*.dic']\n"
+        "  ignore_dirs:\n    remove: ['node_modules']\n    add: [build-cache]\n"
+    )
+
+    corpus = load_config(yaml_file).corpus
+
+    assert corpus.ignore_globs == defaults.ignore_globs + ["*.dic"]
+    assert "node_modules" not in corpus.ignore_dirs
+    assert corpus.ignore_dirs == [d for d in defaults.ignore_dirs if d != "node_modules"] + ["build-cache"]
+    assert isinstance(corpus.roots[0], Path)
+    assert corpus.ignore_dirs_with == defaults.ignore_dirs_with
+    assert CorpusConfig().ignore_globs == defaults.ignore_globs
+
+
+# through the yaml: a plain list still replaces the defaults
+def test_yaml_plain_list_still_replaces(tmp_path):
+    yaml_file = tmp_path / "exp.yaml"
+    yaml_file.write_text("corpus:\n  ignore_globs: ['*.dic']\n")
+    assert load_config(yaml_file).corpus.ignore_globs == ["*.dic"]
+
+
+# through the yaml: a wrong key inside add/remove stops the load
+def test_yaml_add_remove_typo_fails(tmp_path):
+    yaml_file = tmp_path / "exp.yaml"
+    yaml_file.write_text("corpus:\n  ignore_globs:\n    ad: ['*.dic']\n")
+    with pytest.raises(ValueError):
+        load_config(yaml_file)

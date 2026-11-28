@@ -1,6 +1,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import yaml
+import logging
+
+log=logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class CorpusConfig:
@@ -100,6 +103,39 @@ class Config:
     ocr: OCRConfig= field(default_factory=OCRConfig)
     ingest: IngestConfig=field(default_factory=IngestConfig)
 
+def merge_list(defaults:list[str],value,name:str)->list[str]:
+    if isinstance(value,list):
+        return value.copy()
+    if not isinstance(value,dict):
+        raise ValueError(f"Wrong config input in {name}")
+    if value.keys()-{"add","remove"}:
+        raise ValueError(f"Invalid values for {name} in config")
+    add_values=value.get("add")
+    remove_values=value.get("remove")
+    if add_values is None:
+        add_values=[]
+    if remove_values is None:
+        remove_values=[]
+    if not isinstance(add_values,list):
+        raise ValueError(f"'add' must be a list in {name}")
+    if not isinstance(remove_values,list):
+        raise ValueError(f"'remove' must be a list in {name}")
+    conflicts=set(add_values) & set(remove_values)
+    if conflicts:
+        raise ValueError(f"Found conflicts in {name}: {conflicts}")
+    result=defaults.copy()
+    for v in remove_values:
+        if v not in result:
+            log.warning(f"{v} in {name} couldnt be removed")
+        else:
+            result.remove(v)
+    for v in add_values:
+        v=v.strip()
+        if not v or v in result:#we add only if its valid and not already there
+            continue
+        result.append(v)
+    return result
+
 def load_config(path: str | Path)->Config:
     with open(path,encoding="utf-8") as f:
         data=yaml.safe_load(f) or {}
@@ -108,6 +144,10 @@ def load_config(path: str | Path)->Config:
         if key not in allowed:
             raise ValueError(f"unknown config section {key}")
     corpus_data= dict(data.get("corpus",{}))
+    corpus_defaults=CorpusConfig()
+    for name in ("ignore_globs", "ignore_dirs"):
+        if name in corpus_data:
+            corpus_data[name] = merge_list(getattr(corpus_defaults, name), corpus_data[name], name)
     new_roots=[]
     for r in corpus_data.get("roots",[]):#we make strs to paths
         new_roots.append(Path(r).expanduser())
