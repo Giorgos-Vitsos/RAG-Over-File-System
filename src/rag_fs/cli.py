@@ -5,6 +5,7 @@ import sys
 from rag_fs.config import ChunkingConfig,CorpusConfig,load_config
 from rag_fs.ingest.cache import drop_cached,open_cache,load_manifest,save_manifest
 from rag_fs.ingest.file_scanner import ScannerResult,scan
+from rag_fs.ingest.snapshot import build_snapshot,compare_snapshot,read_snapshot,write_snapshot
 from rag_fs.ingest.pipeline import read_files
 from rag_fs.models import Document,save_jsonl,load_jsonl,Chunk
 from rag_fs.ingest.quality import quality_reasons
@@ -34,7 +35,12 @@ def main(argv:list[str]|None=None):
     chunk_cmd=commands.add_parser("chunk", help="chunks the parsed data")
     chunk_cmd.add_argument("config",type=Path)
     chunk_cmd.add_argument("--sample",type=int,metavar="N",help="returns samples of the chunking")
-
+    freeze_cmd=commands.add_parser("freeze",help="save the list of corpus files and their hashes")
+    freeze_cmd.add_argument("config",type=Path)
+    freeze_cmd.add_argument("--force",action="store_true",default=False,help="replace a snapshot that exists")
+    verify_cmd=commands.add_parser("verify",help="check the corpus against the snapshot")
+    verify_cmd.add_argument("config",type=Path)
+    verify_cmd.add_argument("--list",action="store_true",default=False,help="also print which files changed")
 
     args=parser.parse_args(argv)
     if args.command=="scan":
@@ -45,6 +51,10 @@ def main(argv:list[str]|None=None):
         run_show(args,parser)
     elif args.command=="chunk":
         run_chunk(args,parser)
+    elif args.command=="freeze":
+        run_freeze(args,parser)
+    elif args.command=="verify":
+        run_verify(args,parser)
 
 def run_show(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     config=load_config(args.config)
@@ -91,6 +101,40 @@ def print_doc(doc:Document)->None:
         print(f"quality:{', '.join(reasons)}")
     print()
     print(text)
+
+def run_freeze(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    config=load_config(args.config)
+    if not config.corpus.roots:
+        parser.error("The config has no corpus roots")
+    snapshot=build_snapshot(scan(config.corpus).files)
+    path=Path(config.ingest.snapshot)
+    try:
+        write_snapshot(snapshot,path,force=args.force)
+    except FileExistsError:
+        parser.error(f"{path} exists, the corpus is already frozen; use --force to replace it")
+    print(f"Froze {snapshot['count']} files in {path}")
+    print(f"digest {snapshot['digest']}")
+
+def run_verify(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    config=load_config(args.config)
+    path=Path(config.ingest.snapshot)
+    if not path.is_file():
+        parser.error(f"No snapshot in {path}, run freeze first")
+    try:
+        snapshot=read_snapshot(path)
+    except ValueError as e:
+        parser.error(str(e))
+    diff=compare_snapshot(snapshot,scan(config.corpus).files)
+    if diff.ok:
+        print(f"Same as the snapshot: {snapshot['count']} files, digest {snapshot['digest']}")
+        return
+    print(f"Changed since the snapshot ({snapshot['count']} files, digest {snapshot['digest']}):")
+    print(f"added {len(diff.added)}, removed {len(diff.removed)}, changed {len(diff.changed)}")
+    if args.list:
+        for kind,keys in (("added",diff.added),("removed",diff.removed),("changed",diff.changed)):
+            for root_id,rel in keys:
+                print(f"{kind}: {root_id}/{rel}")
+    sys.exit(1)
 
 def run_scan(args:argparse.Namespace)->None:
     roots=[]

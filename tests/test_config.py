@@ -291,3 +291,11 @@ def test_yaml_add_remove_typo_fails(tmp_path):
     yaml_file.write_text("corpus:\n  ignore_globs:\n    ad: ['*.dic']\n")
     with pytest.raises(ValueError):
         load_config(yaml_file)
+
+
+# the snapshot of the frozen corpus goes in data/ by default, which is not in git (D127)
+def test_snapshot_path(tmp_path):
+    assert IngestConfig().snapshot == "data/corpus_manifest.json"
+    yaml_file = tmp_path / "exp.yaml"
+    yaml_file.write_text("ingest:\n  snapshot: other/s.json\n")
+    assert load_config(yaml_file).ingest.snapshot == "other/s.json"
