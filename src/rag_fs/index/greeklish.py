@@ -1,5 +1,6 @@
 import re
 from rag_fs.index.tokenizer import STOP_WORDS
+from rag_fs.index.typos import TypoIndex
 
 GREEK_PAIRS = {"ου": "u", "αι": "e", "ει": "i", "οι": "i", "υι": "i", "αυ": "av", "ευ": "ev",
                "μπ": "b", "ντ": "d", "γκ": "g", "γγ": "g"}
@@ -12,7 +13,8 @@ LATIN_PAIRS = {"th": ["th", "ti"], "ch": ["x"], "ks": ["x"], "ph": ["f"], "ou": 
                "ei": ["i","ei"], "oi": ["i","oi"], "ui": ["i"], "au": ["av"], "af": ["av", "af"], "eu": ["ev"],
                "ef": ["ev", "ef"], "ey": ["ev"], "ay": ["av"], "oo": ["u"], "mp": ["b"], "nt": ["d"], "gk": ["g"], "gg": ["g"]}
 LATIN_ONE = {"b": ["b", "v"], "c": ["k"], "h": ["i", "x"], "u": ["u", "i"], "w": ["o"], "y": ["i","g"], "8": ["th"],"0":["th"],"3":["x"]}
-MAX_KEYS=64#the number of different char tries 
+MAX_KEYS=64#the number of different char tries
+NEAR_KEY_LENGTH = 6#the number of chars we need to search
 KEEP = frozenset({"os", "meta", "pos", "ton", "tin","pros","ego","su","sas"})#english that shouldnt get mixed with greek
 SHORT_FORMS={"gt":"γιατι","dld":"δηλαδη","nmz":"νομιζω","nmzw":"νομιζω","tpt":"τιποτα","tpta":"τιποτα","kt":"κατι","ksr":"ξερω","tn":"την","mn":"μην","sn":"σαν"}
 GREEK = re.compile(r"[α-ω]")
@@ -20,15 +22,22 @@ LATIN_WORD = re.compile(r"[a-z038]*[a-z][a-z038]*")
 
 class GreeklishLookup:
     vocabulary:dict[str,int]
+    near_keys: TypoIndex | None
 
-    def __init__(self,vocabulary:dict[str,int]):
+    def __init__(self,vocabulary:dict[str,int],near:bool=True):
         self.vocabulary=vocabulary
         self.by_key={}
+        key_df={}
         for word in vocabulary:
             if is_greek(word):
                 key=greek_key(word)
                 self.by_key.setdefault(key, []).append(word)
+                key_df[key]=max(key_df.get(key,0),vocabulary[word])
         self.stop_keys=set()
+        if near:
+            self.near_keys=TypoIndex(key_df,distance=near_key_distance)
+        else:
+            self.near_keys=None
         for word in STOP_WORDS:
             if is_greek(word):
                 self.stop_keys.add(greek_key(word))
@@ -48,11 +57,13 @@ class GreeklishLookup:
         found=set()
         for key in latin_keys(word):
             found.update(self.by_key.get(key,[]))
+        if not found and self.near_keys is not None:
+            for key in latin_keys(word):
+                for near_key in self.near_keys.near(key,limit=None):
+                    found.update(self.by_key[near_key])
         ranked=sorted(found,key=lambda greek:(-self.vocabulary[greek],greek))#sort by freq and the alphabeticaly
         return ranked[:limit]
         
-        
-
 def is_greek(word:str)->bool:
     greek=re.search(GREEK,word)
     if greek is not None:
@@ -89,21 +100,32 @@ def latin_keys(word: str) -> set[str]:
         keys = [k + o for k in keys for o in options][:MAX_KEYS]
     return {single(k) for k in keys}
 
-def expand_query(tokens:list[str],lookup:GreeklishLookup)-> list[list[str]]:
+def expand_query(tokens:list[str],lookup:GreeklishLookup,typos:TypoIndex|None=None)-> list[list[str]]:
     out=[]
     for token in tokens:
         if not is_latin(token):#already greek or num
-            out.append([token])                    
+            group=[token]
+            if typos is not None:
+                group.extend(typos.near(token))
+            out.append(group)                    
             continue
         if lookup.is_small(token):#too small to care
             continue
         group=[]
         if token not in SHORT_FORMS:
-            group.append(token)                   
-        for greek in lookup.to_greek(token):
-            if greek not in STOP_WORDS:
-                group.append(greek)
+            group.append(token)
+        greek=[]                   
+        for g in lookup.to_greek(token):
+            if g not in STOP_WORDS:
+                greek.append(g)
+        group.extend(greek)
+        if not greek and typos is not None:
+            group.extend(typos.near(token))
         out.append(group)
     return out
 
-    
+def near_key_distance(key)->int:
+    if len(key)>=NEAR_KEY_LENGTH:
+        return 1
+    else:
+        return 0
