@@ -3,6 +3,7 @@ import multiprocessing
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+from pathlib import Path
 import numpy as np
 from scipy import sparse
 from rag_fs.index.tokenizer import TokenizerOptions, tokenize
@@ -38,27 +39,54 @@ class KeywordIndex:
     @classmethod
     def build(cls,chunks:list[Chunk],options:TokenizerOptions=TokenizerOptions(),workers:int= 1,k1:float=K1,b:float = B)->"KeywordIndex":
         index=cls(options,k1,b)
+        index.add(chunks,workers)
+        return index
+
+    def add(self,chunks:list[Chunk],workers:int=1)->None:
         ids=[]
         paths=[]
         for chunk in chunks:
             ids.append(chunk.chunk_id)
             paths.append(str(chunk.file_path))
-        if len(set(ids)) != len(ids):
+        all_ids=self.chunk_ids+ids
+        if len(set(all_ids)) != len(all_ids):
             raise ValueError("chunk ids must be unique")
-        token_lists = tokenize_all([chunk.index_text for chunk in chunks], options, workers)
+        token_lists = tokenize_all([chunk.index_text for chunk in chunks], self.options, workers)
         rows, cols, counts = [], [], []
         for row, tokens in enumerate(token_lists):#row is the pos of the chunk
             for term, count in Counter(tokens).items():
-                col=index.vocabulary.setdefault(term, len(index.vocabulary))#new word goes to new col
+                col=self.vocabulary.setdefault(term, len(self.vocabulary))#new word goes to new col
                 rows.append(row)
                 cols.append(col)
                 counts.append(count)
-        index.chunk_ids=ids
-        index.file_paths=paths
-        index.lengths = np.array([len(tokens) for tokens in token_lists], dtype=np.int64)
-        shape=(len(chunks), len(index.vocabulary))#we need it because csc will remove empty but we need to know the locations
-        index.matrix=sparse.csc_matrix((counts, (rows, cols)), shape=shape, dtype=np.int32)
-        return index
+        shape=(len(chunks), len(self.vocabulary))
+        new=sparse.csc_matrix((counts, (rows, cols)), shape=shape, dtype=np.int32)#new chunks array
+        self.matrix.resize((len(self.chunk_ids), len(self.vocabulary)))#we make space for them in the old matrix
+        self.matrix=sparse.csc_matrix(sparse.vstack([self.matrix, new]))#we never move the old ones
+        lengths=np.array([len(tokens) for tokens in token_lists], dtype=np.int64)
+        self.lengths=np.concatenate([self.lengths, lengths])
+        self.chunk_ids=all_ids
+        self.file_paths=self.file_paths+paths
+
+    def remove(self,file_paths:list[Path])->int:
+        gone={str(path) for path in file_paths}
+        folders=tuple(path+"/" for path in gone)#in case we removed a parent the rest needs to go
+        keep=[]
+        for row, path in enumerate(self.file_paths):#for all the files we have
+            if path not in gone and not path.startswith(folders):
+                keep.append(row)
+        removed=len(self.chunk_ids)-len(keep)
+        if removed==0:
+            return 0
+        self.chunk_ids=[self.chunk_ids[row] for row in keep]#we update the rest of the object
+        self.file_paths=[self.file_paths[row] for row in keep]
+        self.lengths=self.lengths[keep]
+        matrix=self.matrix[keep, :]
+        used=np.flatnonzero(np.diff(matrix.indptr))#we remove all unused words
+        words=list(self.vocabulary)#the word of each col
+        self.vocabulary={words[old]: new for new, old in enumerate(used)}#we swift everything to fill the gaps 
+        self.matrix=matrix[:, used]
+        return removed
 
     def __len__(self) -> int:
         return len(self.chunk_ids)
