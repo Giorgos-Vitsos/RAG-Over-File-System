@@ -1,10 +1,14 @@
-# the index and search commands (R2.4, D132, D134): from saved chunks to answers in the terminal
+# the index and search commands (R2.4, D132, D134, D135): from saved chunks to answers in the terminal
 # every test runs inside tmp_path, so the default paths (data/...) never touch the real ones
+import io
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+import rag_fs.cli
 from rag_fs.cli import main
 from rag_fs.config import Config, IndexConfig, load_config
 from rag_fs.index.greeklish import expand_query
@@ -239,7 +243,8 @@ def test_search_n(here, capsys):
     capsys.readouterr()
     assert len(search(capsys, yaml_file, "same")[0]) == 10
     assert [r[2] for r in search(capsys, yaml_file, "same", "-n", "3")[0]] == ["c00", "c01", "c02"]
-    assert len(search(capsys, yaml_file, "-n", "20", "same")[0]) == 20
+    main(["search", "-n", "20", str(yaml_file), "same"])      # not between the yaml and the question: argparse takes the question as empty
+    assert len(answers(capsys.readouterr().out)[0]) == 20
     assert len(search(capsys, yaml_file, "same", "-n", "500")[0]) == 30
 
 
@@ -306,8 +311,9 @@ def test_search_wrong_n(ready, capsys, n):
     fails(capsys, "search", ready, "retriever", "-n", n)
 
 
-@pytest.mark.parametrize("question", [[], [""], ["  "], ["", " "]])
-def test_search_no_question(ready, here, capsys, question):
+# an empty question is a mistake; no question at all means the questions come from the keyboard (below)
+@pytest.mark.parametrize("question", [[""], ["  "], ["", " "]])
+def test_search_empty_question(ready, here, capsys, question):
     fails(capsys, "search", ready, *question)
     assert not (here / "data").exists()
 
@@ -359,3 +365,193 @@ def test_log_not_on_error(ready, here, capsys):
     index_file(here).unlink()
     fails(capsys, "search", ready, "retriever")
     assert not (here / "data").exists()
+
+
+# --- search without a question: the index loads once and the questions come from the keyboard (D135) ---
+
+# types these lines and then ctrl+d; gives what was printed
+def ask(capsys, monkeypatch, yaml_file, typed, *more):
+    monkeypatch.setattr("sys.stdin", io.StringIO(typed))
+    main(["search", str(yaml_file), *more])
+    return capsys.readouterr().out
+
+
+# the results of each question: every answer starts again from position 1
+def answers(out):
+    groups = []
+    for line in out.splitlines():
+        m = re.fullmatch(r"(?:> )*\s*(\d+)\.\s+(\d+\.\d+)\s+(.+)", line)
+        if m:
+            if m[1] == "1":
+                groups.append([])
+            groups[-1].append((int(m[1]), float(m[2]), m[3]))
+    return groups
+
+
+def count_calls(monkeypatch, where, name):
+    calls, real = [], getattr(where, name)
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(where, name, counted)
+    return calls
+
+
+def test_ask_same_as_search(ready, capsys, monkeypatch):
+    questions = ["retriever", "ptyxiakh", "the rent of budget_2024.xlsx", "retriever"]
+    expected = [search(capsys, ready, q)[0] for q in questions]
+    out = ask(capsys, monkeypatch, ready, "".join(q + "\n" for q in questions))
+    assert answers(out) == expected
+
+
+def test_ask_loads_once(ready, capsys, monkeypatch):
+    calls = count_calls(monkeypatch, SearchIndex, "load")
+    out = ask(capsys, monkeypatch, ready, "retriever\nrent\nretriever\n")
+    assert len(calls) == 1 and len(answers(out)) == 3
+
+
+def test_ask_times(ready, capsys, monkeypatch):
+    out = ask(capsys, monkeypatch, ready, "retriever\nrent\nzzzzzz\n")
+    assert len(re.findall(r"load \d+ ms", out)) == 1
+    assert len(re.findall(r"search \d+\.\d ms", out)) == 3
+
+
+# the wait for the load comes before the first question, not after it
+def test_ask_loads_before_the_first_question(ready, capsys, monkeypatch):
+    calls = count_calls(monkeypatch, SearchIndex, "load")
+    seen = []
+
+    class Keyboard(io.StringIO):
+        def readline(self, *args):
+            seen.append(len(calls))
+            return super().readline(*args)
+    monkeypatch.setattr("sys.stdin", Keyboard("retriever\n"))
+    main(["search", str(ready)])
+    assert seen and set(seen) == {1}
+
+
+def test_ask_n(here, capsys, monkeypatch):
+    yaml_file = setup(here, [chunk(f"c{i:02}", "same words") for i in range(30)])
+    main(["index", str(yaml_file)])
+    capsys.readouterr()
+    assert [len(a) for a in answers(ask(capsys, monkeypatch, yaml_file, "same\nwords\n"))] == [10, 10]
+    assert [len(a) for a in answers(ask(capsys, monkeypatch, yaml_file, "same\nwords\n", "-n", "3"))] == [3, 3]
+
+
+# --text reads the chunks, which is slow: once, for all the questions
+def test_ask_text(ready, capsys, monkeypatch):
+    calls = count_calls(monkeypatch, rag_fs.cli, "load_jsonl")
+    out = ask(capsys, monkeypatch, ready, "πτυχιακή\nrent\n", "--text")
+    assert out.index(THESIS) < out.index(CHUNKS[0].index_text) < out.index(MONEY) < out.index(CHUNKS[3].index_text)
+    assert len(calls) == 1
+    out = ask(capsys, monkeypatch, ready, "πτυχιακή\nrent\n")
+    assert CHUNKS[0].index_text not in out and len(calls) == 1
+
+
+# a question that finds nothing does not stop the next one
+def test_ask_no_results(ready, capsys, monkeypatch):
+    out = ask(capsys, monkeypatch, ready, "zzzzzz\n!!!\nretriever\n")
+    assert out.lower().count("no results") == 2 and len(answers(out)) == 1
+
+
+# enter alone is not a question and not the end
+@pytest.mark.parametrize("empty", ["\n", "   \n", "\t\n \n\n"])
+def test_ask_empty_line(ready, here, capsys, monkeypatch, empty):
+    out = ask(capsys, monkeypatch, ready, "retriever\n" + empty + "rent\n" + empty)
+    assert len(answers(out)) == 2 and "no results" not in out.lower()
+    assert (here / "data" / "queries.txt").read_text(encoding="utf-8") == "retriever\nrent\n"
+
+
+# ctrl+d at once: nothing asked, nothing in the list
+def test_ask_nothing(ready, here, capsys, monkeypatch):
+    assert answers(ask(capsys, monkeypatch, ready, "")) == []
+    assert not (here / "data").exists()
+
+
+# ctrl+d in the middle of a line
+def test_ask_last_line_without_enter(ready, capsys, monkeypatch):
+    assert len(answers(ask(capsys, monkeypatch, ready, "rent\nretriever"))) == 2
+
+
+# ctrl+c is a normal end too: no traceback, and what was asked is in the list
+def test_ask_ctrl_c(ready, here, capsys, monkeypatch):
+    class Keyboard(io.StringIO):
+        def readline(self, *args):
+            line = super().readline(*args)
+            if not line:
+                raise KeyboardInterrupt
+            return line
+    monkeypatch.setattr("sys.stdin", Keyboard("retriever\n"))
+    main(["search", str(ready)])
+    assert len(answers(capsys.readouterr().out)) == 1
+    assert (here / "data" / "queries.txt").read_text(encoding="utf-8") == "retriever\n"
+
+
+def test_ask_log(ready, here, capsys, monkeypatch):
+    ask(capsys, monkeypatch, ready, "  retriever\t notes \nΠού είναι η πτυχιακή;\nzzzzzz\nzzzzzz\n")
+    log = here / "data" / "queries.txt"
+    assert log.read_text(encoding="utf-8") == "retriever notes\nΠού είναι η πτυχιακή;\nzzzzzz\nzzzzzz\n"
+
+
+# each question is saved when it is asked, so a crash later does not lose it
+def test_ask_log_at_once(ready, here, monkeypatch):
+    log, seen = here / "data" / "queries.txt", []
+
+    class Keyboard(io.StringIO):
+        def readline(self, *args):
+            seen.append(log.read_text(encoding="utf-8") if log.exists() else "")
+            return super().readline(*args)
+    monkeypatch.setattr("sys.stdin", Keyboard("retriever\nrent\n"))
+    main(["search", str(ready)])
+    assert seen == ["", "retriever\n", "retriever\nrent\n"]
+
+
+# one question in the command: it answers and stops, the keyboard is not read
+def test_one_question_does_not_ask(ready, capsys, monkeypatch):
+    out = ask(capsys, monkeypatch, ready, "rent\nrent\n", "retriever")
+    assert len(answers(out)) == 1 and MONEY not in out
+
+
+# what stops a search stops it before any question is read
+@pytest.mark.parametrize("wrong", ["n", "index", "chunks"])
+def test_ask_errors(ready, here, capsys, monkeypatch, wrong):
+    class Keyboard(io.StringIO):
+        def readline(self, *args):
+            raise AssertionError("asked a question")
+    monkeypatch.setattr("sys.stdin", Keyboard("retriever\n"))
+    if wrong == "index":
+        index_file(here).unlink()
+    if wrong == "chunks":
+        chunks_file(here).unlink()
+    fails(capsys, "search", ready, *(["-n", "0"] if wrong == "n" else []))
+    assert not (here / "data").exists()
+
+
+# --- the search starts fast: the libraries that read files are only for the commands that read files (D135) ---
+
+HEAVY = ["pandas", "pytesseract", "PIL", "pymupdf", "openpyxl", "docx", "pptx", "bs4", "libarchive", "tree_sitter",
+         "rag_fs.ingest.parsers", "rag_fs.ingest.pipeline", "rag_fs.ingest.chunker"]
+
+
+# a new python, because here the other tests have already imported everything
+def heavy_after(code, *args):
+    code = "import sys\n" + code + f"\nprint([m for m in {HEAVY!r} if m in sys.modules], file=sys.stderr)"
+    done = subprocess.run([sys.executable, "-c", code, *map(str, args)], capture_output=True, text=True, input="rent\n")
+    assert done.returncode == 0, done.stderr
+    return done.stderr.strip().splitlines()[-1]
+
+
+def test_import_is_light():
+    assert heavy_after("import rag_fs.cli") == "[]"
+
+
+@pytest.mark.parametrize("args", [["index"], ["search", "retriever"], ["search"], ["search", "retriever", "--text"]])
+def test_commands_are_light(ready, args):
+    code = "from rag_fs.cli import main\nmain([sys.argv[1], sys.argv[-1], *sys.argv[2:-1]])"
+    assert heavy_after(code, *args, ready) == "[]"
+
+
+# the list above is right: a command that reads files does load them
+def test_heavy_names():
+    assert heavy_after("import rag_fs.ingest.pipeline, rag_fs.ingest.chunker") == repr(HEAVY)

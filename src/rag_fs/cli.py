@@ -3,13 +3,9 @@ from collections import Counter
 import argparse
 import sys
 from rag_fs.config import ChunkingConfig,Config,CorpusConfig,load_config
-from rag_fs.ingest.cache import drop_cached,open_cache,load_manifest,save_manifest
 from rag_fs.ingest.file_scanner import ScannerResult,file_sha256,scan
 from rag_fs.ingest.snapshot import build_snapshot,compare_snapshot,read_snapshot,write_snapshot
-from rag_fs.ingest.pipeline import read_files
 from rag_fs.models import Document,save_jsonl,load_jsonl,Chunk
-from rag_fs.ingest.quality import quality_reasons
-from rag_fs.ingest.chunker import chunk_doc,length_stats
 from rag_fs.index.store import SearchIndex
 from rag_fs.logs import show_warnings
 import json
@@ -47,7 +43,7 @@ def main(argv:list[str]|None=None):
     index_cmd.add_argument("config",type=Path)
     search_cmd=commands.add_parser("search",help="find the chunks that match a question")
     search_cmd.add_argument("config",type=Path)
-    search_cmd.add_argument("question",nargs="+")
+    search_cmd.add_argument("question",nargs="*")
     search_cmd.add_argument("-n",type=int,default=10,help="how many results")
     search_cmd.add_argument("--text",action="store_true",default=False,help="also print the text of each result")
 
@@ -70,6 +66,7 @@ def main(argv:list[str]|None=None):
         run_search(args,parser)
 
 def run_show(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    from rag_fs.ingest.quality import quality_reasons
     config=load_config(args.config)
     if sum([args.file is not None,args.status is not None,args.quality])!=1:
         parser.error("Wrong number of arguments give one of: a file, --status, --quality")
@@ -105,6 +102,7 @@ def run_show(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
                 print_doc(doc)
 
 def print_doc(doc:Document)->None:
+    from rag_fs.ingest.quality import quality_reasons
     text=doc.raw_text
     print(f"{doc.file_path}    ({doc.root_id})")
     print()
@@ -160,6 +158,8 @@ def run_scan(args:argparse.Namespace)->None:
     print_results(result)
 
 def run_ingest(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    from rag_fs.ingest.cache import drop_cached,open_cache,load_manifest,save_manifest#slow imports, so only when needed
+    from rag_fs.ingest.pipeline import read_files
     config=load_config(args.config)
     if not config.corpus.roots:
         parser.error("The config has no corpus roots")
@@ -183,6 +183,7 @@ def run_ingest(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     print_summary(docs,ScannerResult(result.files,result.ignored+inner_ignored))
 
 def run_chunk(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    from rag_fs.ingest.chunker import chunk_doc,length_stats
     config=load_config(args.config)
     if args.sample is not None:
         if args.sample<1:
@@ -245,7 +246,7 @@ def run_index(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
 def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     config=load_config(args.config)
     question=" ".join(" ".join(args.question).split())#cleans up the question
-    if not question:
+    if args.question and not question:
         parser.error("give a question")
     if args.n<1:
         parser.error("-n should be at least 1")
@@ -255,22 +256,37 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
         index=SearchIndex.load(index_path,file_sha256(chunks_path))
     except (FileNotFoundError,ValueError) as e:
         parser.error(str(e))
-    loaded=time.perf_counter()
-    hits=index.search(question,args.n)
-    done=time.perf_counter()
-    log_question(question,config.index.query_log)
+    seconds=time.perf_counter()-start
     texts={}
     if args.text:
         for chunk in load_jsonl(Chunk,chunks_path):
             texts[chunk.chunk_id]=chunk.index_text#we make a dict with the text related to the chunk
+    print(f"load {seconds*1000:.0f} ms")
+    if question:#one question and we stop
+        answer(index,question,args.n,texts,config.index.query_log)
+        return
+    print("ctrl+d to stop")
+    try:
+        while True:#stays loaded for all
+            question=" ".join(input("> ").split())
+            if question:
+                answer(index,question,args.n,texts,config.index.query_log)
+    except (EOFError,KeyboardInterrupt):
+        print()
+
+def answer(index:SearchIndex,question:str,n:int,texts:dict[str,str],query_log:str)->None:
+    start=time.perf_counter()
+    hits=index.search(question,n)
+    seconds=time.perf_counter()-start
+    log_question(question,query_log)
     if not hits:
         print("No results")
     for place,(chunk_id,score) in enumerate(hits,start=1):
         print(f"{place}. {score:.3f} {chunk_id}")
-        if args.text:
+        if texts:
             print(texts[chunk_id])
             print()
-    print(f"load {(loaded-start)*1000:.0f} ms, search {(done-loaded)*1000:.1f} ms")
+    print(f"search {seconds*1000:.1f} ms")
 
 def log_question(question:str,path:str)->None:
     if not path:#no log
@@ -301,6 +317,7 @@ def print_sample(by_type:dict[str,list[Chunk]],sample:int,seed:int)->None:
             print_chunk(c)
 
 def print_chunks(doc:Document,chunking:ChunkingConfig)->None:
+    from rag_fs.ingest.chunker import chunk_doc
     chunks=chunk_doc(doc,chunking)
     print(f"{doc.file_path}    ({doc.root_id})")
     print()
