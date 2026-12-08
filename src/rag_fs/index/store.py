@@ -2,10 +2,9 @@ import pickle
 from dataclasses import dataclass
 from pathlib import Path
 from rag_fs.index.keyword import KeywordIndex
-from rag_fs.index.greeklish import GreeklishLookup
+from rag_fs.index.greeklish import GreeklishLookup,expand_query
 from rag_fs.index.typos import TypoIndex
-from rag_fs.models import Chunk
-from rag_fs.index.tokenizer import TokenizerOptions
+from rag_fs.index.tokenizer import TokenizerOptions,tokenize
 
 VERSION=1
 
@@ -46,3 +45,8 @@ class SearchIndex:
         if not isinstance(index,cls):
             raise ValueError("invalid index,run index again")
         return index
+
+    def search(self,question,n:int=10):
+        tokens=tokenize(question,self.keyword.options)
+        expanded=expand_query(tokens,self.lookup,self.typos)
+        return self.keyword.search(expanded,n)#n is the number of anwsers

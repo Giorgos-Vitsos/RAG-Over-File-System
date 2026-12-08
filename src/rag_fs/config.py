@@ -94,6 +94,11 @@ class LLMConfig:
     api_key_env: str = ""
 
 @dataclass(frozen=True)
+class IndexConfig:
+    folder:str="data/index"
+    query_log:str="data/queries.txt"
+
+@dataclass(frozen=True)
 class Config:
     seed: int = 14
     corpus: CorpusConfig = field(default_factory=CorpusConfig)
@@ -103,6 +108,7 @@ class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
     ocr: OCRConfig= field(default_factory=OCRConfig)
     ingest: IngestConfig=field(default_factory=IngestConfig)
+    index: IndexConfig=field(default_factory=IndexConfig)
 
 def merge_list(defaults:list[str],value,name:str)->list[str]:
     if isinstance(value,list):
@@ -140,7 +146,7 @@ def merge_list(defaults:list[str],value,name:str)->list[str]:
 def load_config(path: str | Path)->Config:
     with open(path,encoding="utf-8") as f:
         data=yaml.safe_load(f) or {}
-    allowed=["seed","corpus","chunking","models","retrieval","llm","ocr","ingest"]
+    allowed=["seed","corpus","chunking","models","retrieval","llm","ocr","ingest","index"]
     for key in data:
         if key not in allowed:
             raise ValueError(f"unknown config section {key}")
@@ -162,5 +168,6 @@ def load_config(path: str | Path)->Config:
         retrieval=RetrievalConfig(**data.get("retrieval",{})),
         llm=LLMConfig(**data.get("llm",{})),
         ocr=OCRConfig(**data.get("ocr",{})),
-        ingest=IngestConfig(**data.get("ingest",{}))
+        ingest=IngestConfig(**data.get("ingest",{})),
+        index=IndexConfig(**data.get("index",{}))
     )

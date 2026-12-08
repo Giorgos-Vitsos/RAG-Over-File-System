@@ -2,17 +2,19 @@ from pathlib import Path
 from collections import Counter
 import argparse
 import sys
-from rag_fs.config import ChunkingConfig,CorpusConfig,load_config
+from rag_fs.config import ChunkingConfig,Config,CorpusConfig,load_config
 from rag_fs.ingest.cache import drop_cached,open_cache,load_manifest,save_manifest
-from rag_fs.ingest.file_scanner import ScannerResult,scan
+from rag_fs.ingest.file_scanner import ScannerResult,file_sha256,scan
 from rag_fs.ingest.snapshot import build_snapshot,compare_snapshot,read_snapshot,write_snapshot
 from rag_fs.ingest.pipeline import read_files
 from rag_fs.models import Document,save_jsonl,load_jsonl,Chunk
 from rag_fs.ingest.quality import quality_reasons
 from rag_fs.ingest.chunker import chunk_doc,length_stats
+from rag_fs.index.store import SearchIndex
 from rag_fs.logs import show_warnings
 import json
 import random
+import time
 
 STATUSES=["ok","ocr","empty","failed","unsupported"]
 
@@ -41,6 +43,13 @@ def main(argv:list[str]|None=None):
     verify_cmd=commands.add_parser("verify",help="check the corpus against the snapshot")
     verify_cmd.add_argument("config",type=Path)
     verify_cmd.add_argument("--list",action="store_true",default=False,help="also print which files changed")
+    index_cmd=commands.add_parser("index",help="build the search index from the chunks")
+    index_cmd.add_argument("config",type=Path)
+    search_cmd=commands.add_parser("search",help="find the chunks that match a question")
+    search_cmd.add_argument("config",type=Path)
+    search_cmd.add_argument("question",nargs="+")
+    search_cmd.add_argument("-n",type=int,default=10,help="how many results")
+    search_cmd.add_argument("--text",action="store_true",default=False,help="also print the text of each result")
 
     args=parser.parse_args(argv)
     if args.command=="scan":
@@ -55,6 +64,10 @@ def main(argv:list[str]|None=None):
         run_freeze(args,parser)
     elif args.command=="verify":
         run_verify(args,parser)
+    elif args.command=="index":
+        run_index(args,parser)
+    elif args.command=="search":
+        run_search(args,parser)
 
 def run_show(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     config=load_config(args.config)
@@ -209,6 +222,63 @@ def run_chunk(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     if args.sample is not None:
         print_sample(by_type,args.sample,config.seed)
 
+def find_paths(config:Config,parser:argparse.ArgumentParser)->tuple[Path,Path]:
+    strategy=config.chunking.strategy#each strategy has its own files
+    chunks_path=Path(config.chunking.chunks_dir)/f"chunks-{strategy}.jsonl"
+    index_path=Path(config.index.folder)/f"index-{strategy}.pkl"
+    if not chunks_path.is_file():
+        parser.error("no chunks, run chunk first")
+    return chunks_path,index_path
+
+def run_index(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    config=load_config(args.config)
+    chunks_path,index_path=find_paths(config,parser)
+    start=time.perf_counter()
+    source=file_sha256(chunks_path)#so later we know if the chunks changed
+    chunks=load_jsonl(Chunk,chunks_path)
+    index=SearchIndex.build(chunks,workers=config.ingest.workers)
+    index.save(index_path,source)
+    seconds=time.perf_counter()-start
+    words=len(index.keyword.vocabulary)
+    print(f"Indexed {len(chunks)} chunks, {words} words ({config.chunking.strategy}) in {seconds:.1f} s")
+
+def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    config=load_config(args.config)
+    question=" ".join(" ".join(args.question).split())#cleans up the question
+    if not question:
+        parser.error("give a question")
+    if args.n<1:
+        parser.error("-n should be at least 1")
+    chunks_path,index_path=find_paths(config,parser)
+    start=time.perf_counter()
+    try:
+        index=SearchIndex.load(index_path,file_sha256(chunks_path))
+    except (FileNotFoundError,ValueError) as e:
+        parser.error(str(e))
+    loaded=time.perf_counter()
+    hits=index.search(question,args.n)
+    done=time.perf_counter()
+    log_question(question,config.index.query_log)
+    texts={}
+    if args.text:
+        for chunk in load_jsonl(Chunk,chunks_path):
+            texts[chunk.chunk_id]=chunk.index_text#we make a dict with the text related to the chunk
+    if not hits:
+        print("No results")
+    for place,(chunk_id,score) in enumerate(hits,start=1):
+        print(f"{place}. {score:.3f} {chunk_id}")
+        if args.text:
+            print(texts[chunk_id])
+            print()
+    print(f"load {(loaded-start)*1000:.0f} ms, search {(done-loaded)*1000:.1f} ms")
+
+def log_question(question:str,path:str)->None:
+    if not path:#no log
+        return
+    out=Path(path).expanduser()
+    out.parent.mkdir(parents=True,exist_ok=True)
+    with open(out,"a",encoding="utf-8") as f:
+        f.write(question+"\n")
 
 def stats_line(name:str,stats:dict)->str:
     words=stats["words"]
