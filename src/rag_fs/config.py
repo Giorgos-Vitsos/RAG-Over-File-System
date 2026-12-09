@@ -80,7 +80,10 @@ class ModelsConfig:
     embedding: str = "BAAI/bge-m3"
     reranker: str = "BAAI/bge-reranker-v2-m3"
     device: str = "auto"
-    batch_size: int = 32
+    batch_size: int = 8
+    def __post_init__(self):
+        if type(self.batch_size) is not int or self.batch_size<1:
+            raise ValueError("batch_size in yaml should be an integer with value 1 or more")
 
 @dataclass(frozen=True)
 class RetrievalConfig:
