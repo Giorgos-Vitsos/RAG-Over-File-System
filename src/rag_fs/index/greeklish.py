@@ -1,5 +1,5 @@
 import re
-from rag_fs.index.tokenizer import STOP_WORDS
+from rag_fs.index.tokenizer import STOP_WORDS,normalize
 from rag_fs.index.typos import TypoIndex
 
 GREEK_PAIRS = {"ου": "u", "αι": "e", "ει": "i", "οι": "i", "υι": "i", "αυ": "av", "ευ": "ev",
@@ -19,6 +19,7 @@ KEEP = frozenset({"os", "meta", "pos", "ton", "tin","pros","ego","su","sas"})#en
 SHORT_FORMS={"gt":"γιατι","dld":"δηλαδη","nmz":"νομιζω","nmzw":"νομιζω","tpt":"τιποτα","tpta":"τιποτα","kt":"κατι","ksr":"ξερω","tn":"την","mn":"μην","sn":"σαν"}
 GREEK = re.compile(r"[α-ω]")
 LATIN_WORD = re.compile(r"[a-z038]*[a-z][a-z038]*")
+EDGES = re.compile(r"^\W+|\W+$")
 
 class GreeklishLookup:
     vocabulary:dict[str,int]
@@ -129,3 +130,39 @@ def near_key_distance(key)->int:
         return 1
     else:
         return 0
+
+def final_sigma(word:str)->str:
+    if word.endswith("σ"):
+        word=word[:-1]+"ς"
+    return word
+
+def greek_question(question:str,lookup: GreeklishLookup)->str:
+    out=[]
+    changed_flag=False
+    for part in question.split():
+        word=EDGES.sub("",normalize(part))
+        if not is_latin(word):#greek
+            out.append(part)#we keep the original to not lose data
+        elif word in SHORT_FORMS and SHORT_FORMS[word] not in STOP_WORDS:#abreviation
+            out.append(SHORT_FORMS[word])
+            changed_flag=True
+        elif lookup.is_small(word):
+            out.append(None)
+        else:
+            similars=lookup.to_greek(word)
+            keep=[]
+            for similar in similars:
+                if similar not in STOP_WORDS:
+                    keep.append(similar)
+            if keep and lookup.vocabulary.get(keep[0],0)>lookup.vocabulary.get(word,0):#the greek is most known that the english 
+                out.append(final_sigma(keep[0]))
+                changed_flag=True
+            else:
+                out.append(part)
+    if not changed_flag:
+        return question
+    final_out=[]
+    for i in out:
+        if i is not None:
+            final_out.append(i)
+    return " ".join(final_out)
