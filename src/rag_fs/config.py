@@ -36,6 +36,10 @@ class CorpusConfig:
     max_archive_size_mb: int = 2048
     max_archive_depth: int = 4
     follow_symlinks: bool = False
+    read_archives:bool=True
+    def __post_init__(self):
+        if type(self.read_archives) is not bool:
+            raise ValueError("read_archives in yaml should be type: bool")
 
 @dataclass(frozen=True)
 class OCRConfig:

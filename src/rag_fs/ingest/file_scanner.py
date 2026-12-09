@@ -48,6 +48,9 @@ def scan(corpus: CorpusConfig,known:dict[Path,tuple[int,float,str]]|None=None)->
                 if matches(name,corpus.ignore_globs):
                     result.ignored.append((path,"ignored_file"))
                     continue
+                if not corpus.read_archives and is_archive(path):
+                    result.ignored.append((path,"archives_off"))
+                    continue
                 if is_sidecar(name,siblings,corpus.ignore_sidecars):
                     result.ignored.append((path,"sidecar_file"))
                     continue

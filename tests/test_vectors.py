@@ -263,4 +263,4 @@ def test_search_is_fast():
         start = time.perf_counter()
         index.search(query, 10)
         times.append(time.perf_counter() - start)
-    assert statistics.median(times) < 0.010
+    assert statistics.median(times) < 0.030  # alone ~0.2 ms, sorting every chunk ~60 ms; 8 test workers at once can give 12 ms
