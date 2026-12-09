@@ -1,6 +1,9 @@
 from pathlib import Path
 import numpy as np
 from rag_fs.models import Chunk
+from rag_fs.index.store import save_labeled,load_labeled
+
+VERSION=1
 
 def normalize(vectors)->np.ndarray:
     vectors=np.array(vectors,dtype=np.float32,copy=True)
@@ -70,3 +73,10 @@ class VectorIndex:
         hits=[(self.chunk_ids[i],float(scores[i])) for i in np.flatnonzero(scores>=cut)]
         hits.sort(key=lambda hit: (-hit[1],hit[0]))#alphabeticaly on tie breaks
         return hits[:n]
+
+    def save(self,path:Path,source:str,model:str)->None:#model is the signature of the model that made the vectors
+        save_labeled(path,{"version": VERSION,"source": source,"model": model},self)
+
+    @classmethod
+    def load(cls,path:Path,source:str,model:str)->"VectorIndex":
+        return load_labeled(path,{"version": VERSION,"source": source,"model": model},cls,"embed")
