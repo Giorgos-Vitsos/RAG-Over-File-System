@@ -41,6 +41,8 @@ def main(argv:list[str]|None=None):
     verify_cmd.add_argument("--list",action="store_true",default=False,help="also print which files changed")
     index_cmd=commands.add_parser("index",help="build the search index from the chunks")
     index_cmd.add_argument("config",type=Path)
+    embed_cmd=commands.add_parser("embed",help="make the vectors of the chunks for the dense search")
+    embed_cmd.add_argument("config",type=Path)
     search_cmd=commands.add_parser("search",help="find the chunks that match a question")
     search_cmd.add_argument("config",type=Path)
     search_cmd.add_argument("question",nargs="*")
@@ -62,6 +64,8 @@ def main(argv:list[str]|None=None):
         run_verify(args,parser)
     elif args.command=="index":
         run_index(args,parser)
+    elif args.command=="embed":
+        run_embed(args,parser)
     elif args.command=="search":
         run_search(args,parser)
 
@@ -242,6 +246,37 @@ def run_index(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     seconds=time.perf_counter()-start
     words=len(index.keyword.vocabulary)
     print(f"Indexed {len(chunks)} chunks, {words} words ({config.chunking.strategy}) in {seconds:.1f} s")
+
+def run_embed(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
+    from rag_fs.index.embedder import Embedder,ModelNotDownloaded
+    from rag_fs.index.vector_cache import VectorCache,embed_all,signature
+    from rag_fs.index.vectors import VectorIndex
+
+    config=load_config(args.config)
+    chunks_path,_=find_paths(config,parser)
+    vectors_path=Path(config.index.folder)/f"vectors-{config.chunking.strategy}.pkl"#different path for each strategy
+    start=time.perf_counter()
+    source=file_sha256(chunks_path)
+    chunks=load_jsonl(Chunk,chunks_path)
+    try:
+        embedder=Embedder(config.models)
+    except ModelNotDownloaded as e:
+        parser.error(f"the model {e.model} is not downloaded")
+    cache=VectorCache(Path(config.index.vector_cache))
+    try:
+        before=len(cache)
+        vectors=embed_all(embedder,cache,[chunk.index_text for chunk in chunks],progress=show_embed_progress)
+        new=len(cache)-before
+    finally:
+        cache.close()
+    print(file=sys.stderr)
+    index=VectorIndex.build(chunks,vectors)
+    index.save(vectors_path,source,signature(embedder.profile))
+    seconds=time.perf_counter()-start
+    print(f"Embedded {len(chunks)} chunks, {new} new, with {embedder.profile.name} ({config.chunking.strategy}) in {seconds:.1f} s")
+
+def show_embed_progress(done:int,total:int)->None:
+    print(f"\r\033[Kembedded {done}/{total} chunks",end="",file=sys.stderr,flush=True)
 
 def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     config=load_config(args.config)

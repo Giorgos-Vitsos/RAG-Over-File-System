@@ -104,6 +104,7 @@ class LLMConfig:
 class IndexConfig:
     folder:str="data/index"
     query_log:str="data/queries.txt"
+    vector_cache:str="data/vectors.db"
 
 @dataclass(frozen=True)
 class Config:
