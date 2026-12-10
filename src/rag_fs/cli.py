@@ -11,6 +11,7 @@ from rag_fs.logs import show_warnings
 import json
 import random
 import time
+from typing import Callable
 
 STATUSES=["ok","ocr","empty","failed","unsupported"]
 
@@ -48,6 +49,7 @@ def main(argv:list[str]|None=None):
     search_cmd.add_argument("question",nargs="*")
     search_cmd.add_argument("-n",type=int,default=10,help="how many results")
     search_cmd.add_argument("--text",action="store_true",default=False,help="also print the text of each result")
+    search_cmd.add_argument("--mode",choices=["bm25","dense"],default="bm25")
 
     args=parser.parse_args(argv)
     if args.command=="scan":
@@ -227,6 +229,9 @@ def run_chunk(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     if args.sample is not None:
         print_sample(by_type,args.sample,config.seed)
 
+def vectors_path_helper(config:Config):
+    return Path(config.index.folder)/f"vectors-{config.chunking.strategy}.pkl"#different path for each strategy
+
 def find_paths(config:Config,parser:argparse.ArgumentParser)->tuple[Path,Path]:
     strategy=config.chunking.strategy#each strategy has its own files
     chunks_path=Path(config.chunking.chunks_dir)/f"chunks-{strategy}.jsonl"
@@ -254,7 +259,7 @@ def run_embed(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
 
     config=load_config(args.config)
     chunks_path,_=find_paths(config,parser)
-    vectors_path=Path(config.index.folder)/f"vectors-{config.chunking.strategy}.pkl"#different path for each strategy
+    vectors_path=vectors_path_helper(config)
     start=time.perf_counter()
     source=file_sha256(chunks_path)
     chunks=load_jsonl(Chunk,chunks_path)
@@ -286,11 +291,18 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
     if args.n<1:
         parser.error("-n should be at least 1")
     chunks_path,index_path=find_paths(config,parser)
+    vectors_path=vectors_path_helper(config)
+    if args.mode=="dense" and not vectors_path.is_file():
+        parser.error(f"file {vectors_path} cannot be found, try run embed first")
     start=time.perf_counter()
+    source=file_sha256(chunks_path)
     try:
-        index=SearchIndex.load(index_path,file_sha256(chunks_path))
+        index=SearchIndex.load(index_path,source)
     except (FileNotFoundError,ValueError) as e:
         parser.error(str(e))
+    find=index.search#find is different func depending on what is needed so we dont rewrite for every single case
+    if args.mode=="dense":
+        find=dense_search(config, parser, index, vectors_path, source)
     seconds=time.perf_counter()-start
     texts={}
     if args.text:
@@ -298,20 +310,41 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
             texts[chunk.chunk_id]=chunk.index_text#we make a dict with the text related to the chunk
     print(f"load {seconds*1000:.0f} ms")
     if question:#one question and we stop
-        answer(index,question,args.n,texts,config.index.query_log)
+        answer(find,question,args.n,texts,config.index.query_log)
         return
     print("ctrl+d to stop")
     try:
         while True:#stays loaded for all
             question=" ".join(input("> ").split())
             if question:
-                answer(index,question,args.n,texts,config.index.query_log)
+                answer(find,question,args.n,texts,config.index.query_log)
     except (EOFError,KeyboardInterrupt):
         print()
 
-def answer(index:SearchIndex,question:str,n:int,texts:dict[str,str],query_log:str)->None:
+def dense_search(config, parser, index, vectors_file, source):
+    from rag_fs.index.embedder import Embedder,ModelNotDownloaded
+    from rag_fs.index.greeklish import greek_question
+    from rag_fs.index.vector_cache import signature
+    from rag_fs.index.vectors import VectorIndex
+
+    try:
+        embedder=Embedder(config.models)#loads the dense model
+    except ModelNotDownloaded as e:
+        parser.error(str(e))
+    try:
+        vectors=VectorIndex.load(vectors_file,source,signature(embedder.profile))#loads the vectors 
+    except (FileNotFoundError, ValueError) as e:
+        parser.error(str(e))
+
+    def find(question,n):#then this find works with dense without reloading all each time
+        greek=greek_question(question,index.lookup)
+        return vectors.search(embedder.embed_query(greek), n)
+
+    return find
+
+def answer(find:Callable[[str,int],list[tuple[str,float]]],question:str,n:int,texts:dict[str,str],query_log:str)->None:
     start=time.perf_counter()
-    hits=index.search(question,n)
+    hits=find(question,n)
     seconds=time.perf_counter()-start
     log_question(question,query_log)
     if not hits:
