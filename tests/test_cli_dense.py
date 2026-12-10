@@ -60,12 +60,10 @@ def questions_to_model(fake):
     return [call["texts"] for call in fake.encoded]
 
 
-# --- the default stays BM25 (until R4), and BM25 never loads the model ---
+# --- BM25 never loads the model (the default mode comes from the yaml, see test_cli_hybrid) ---
 
-def test_default_is_bm25(ready, fake, capsys):
-    plain = search(capsys, ready, "retriever")
-    named = search(capsys, ready, "retriever", "--mode", "bm25")
-    assert results(plain) == results(named) != []
+def test_bm25_never_loads_the_model(ready, fake, capsys):
+    assert results(search(capsys, ready, "retriever", "--mode", "bm25")) != []
     assert fake.made == [] and fake.encoded == []
 
 
@@ -76,7 +74,7 @@ def test_bm25_does_not_need_the_vectors(here, fake, capsys):
     assert results(search(capsys, yaml_file, "retriever", "--mode", "bm25")) != []
 
 
-@pytest.mark.parametrize("mode", ["", "Dense", "vector", "hybrid"])
+@pytest.mark.parametrize("mode", ["", "Dense", "vector", "Hybrid"])
 def test_wrong_mode(ready, fake, capsys, mode):
     fails(capsys, "search", ready, "retriever", "--mode", mode)
     assert fake.made == []

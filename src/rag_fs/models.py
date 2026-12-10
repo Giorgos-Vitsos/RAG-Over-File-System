@@ -43,7 +43,24 @@ class Query:
     author: str
     key_term: str | None = None
     key_term_loc: str | None = None
-    
+
+@dataclass
+class Hit:
+    chunk_id:str
+    file_path:Path
+    score:float
+    bm25_rank:int|None=None
+    dense_rank:int|None=None
+    rerank_score:float|None=None
+
+@dataclass
+class RetrievalResult:
+    question:str
+    mode:str
+    pool:list[Hit]
+    final:list[Hit]
+    timings:dict[str,float]
+
 #we save our objects as json so the rag dont have to read the corpus everytime
 def save_jsonl(items,path):
     with open(path, "w",encoding="utf-8") as f:

@@ -11,7 +11,6 @@ from rag_fs.logs import show_warnings
 import json
 import random
 import time
-from typing import Callable
 
 STATUSES=["ok","ocr","empty","failed","unsupported"]
 
@@ -49,7 +48,7 @@ def main(argv:list[str]|None=None):
     search_cmd.add_argument("question",nargs="*")
     search_cmd.add_argument("-n",type=int,default=10,help="how many results")
     search_cmd.add_argument("--text",action="store_true",default=False,help="also print the text of each result")
-    search_cmd.add_argument("--mode",choices=["bm25","dense"],default="bm25")
+    search_cmd.add_argument("--mode",choices=["bm25","dense","hybrid"],default=None,help="without it, the retriever of the yaml")
 
     args=parser.parse_args(argv)
     if args.command=="scan":
@@ -290,9 +289,19 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
         parser.error("give a question")
     if args.n<1:
         parser.error("-n should be at least 1")
+
+    from dataclasses import replace
+    from rag_fs.retrieve.retriever import MODES,Retriever
+
+    if args.mode is not None:
+        mode=args.mode
+    else:
+        mode=config.retrieval.retriever
+    if mode not in MODES:
+        parser.error(f"unknown mode {mode} in retrieval.retriever, use one of {', '.join(MODES)}")
     chunks_path,index_path=find_paths(config,parser)
     vectors_path=vectors_path_helper(config)
-    if args.mode=="dense" and not vectors_path.is_file():
+    if mode!="bm25" and not vectors_path.is_file():#cant find vectors so we error before loading to save time
         parser.error(f"file {vectors_path} cannot be found, try run embed first")
     start=time.perf_counter()
     source=file_sha256(chunks_path)
@@ -300,9 +309,11 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
         index=SearchIndex.load(index_path,source)
     except (FileNotFoundError,ValueError) as e:
         parser.error(str(e))
-    find=index.search#find is different func depending on what is needed so we dont rewrite for every single case
-    if args.mode=="dense":
-        find=dense_search(config, parser, index, vectors_path, source)
+    vectors,embedder=None,None#bm25 dont need them
+    if mode!="bm25":
+        vectors,embedder=load_dense(config,parser,vectors_path,source)#load only if needed
+    retrieval=replace(config.retrieval,pool_size=max(config.retrieval.pool_size,args.n),top_k=args.n)
+    retriever=Retriever(retrieval,index,vectors,embedder)
     seconds=time.perf_counter()-start
     texts={}
     if args.text:
@@ -310,20 +321,19 @@ def run_search(args:argparse.Namespace,parser:argparse.ArgumentParser)->None:
             texts[chunk.chunk_id]=chunk.index_text#we make a dict with the text related to the chunk
     print(f"load {seconds*1000:.0f} ms")
     if question:#one question and we stop
-        answer(find,question,args.n,texts,config.index.query_log)
+        answer(retriever,mode,question,texts,config.index.query_log)
         return
     print("ctrl+d to stop")
     try:
         while True:#stays loaded for all
             question=" ".join(input("> ").split())
             if question:
-                answer(find,question,args.n,texts,config.index.query_log)
+                answer(retriever,mode,question,texts,config.index.query_log)
     except (EOFError,KeyboardInterrupt):
         print()
 
-def dense_search(config, parser, index, vectors_file, source):
+def load_dense(config,parser,vectors_file,source):#loads vectors and models
     from rag_fs.index.embedder import Embedder,ModelNotDownloaded
-    from rag_fs.index.greeklish import greek_question
     from rag_fs.index.vector_cache import signature
     from rag_fs.index.vectors import VectorIndex
 
@@ -332,29 +342,30 @@ def dense_search(config, parser, index, vectors_file, source):
     except ModelNotDownloaded as e:
         parser.error(str(e))
     try:
-        vectors=VectorIndex.load(vectors_file,source,signature(embedder.profile))#loads the vectors 
+        vectors=VectorIndex.load(vectors_file,source,signature(embedder.profile))#loads the vectors
     except (FileNotFoundError, ValueError) as e:
         parser.error(str(e))
+    return vectors,embedder
 
-    def find(question,n):#then this find works with dense without reloading all each time
-        greek=greek_question(question,index.lookup)
-        return vectors.search(embedder.embed_query(greek), n)
+def answer(retriever,mode:str,question:str,texts:dict[str,str],query_log:str)->None:
+    from rag_fs.retrieve.retriever import rank_files
 
-    return find
-
-def answer(find:Callable[[str,int],list[tuple[str,float]]],question:str,n:int,texts:dict[str,str],query_log:str)->None:
-    start=time.perf_counter()
-    hits=find(question,n)
-    seconds=time.perf_counter()-start
-    log_question(question,query_log)
-    if not hits:
+    result=retriever.search(question,mode)
+    log_question(question,query_log)#for testing dont forget to stop writing on final product
+    if not result.final:
         print("No results")
-    for place,(chunk_id,score) in enumerate(hits,start=1):
-        print(f"{place}. {score:.3f} {chunk_id}")
+    for place,hit in enumerate(result.final,start=1):
+        if mode=="hybrid":
+            print(f"{place}. {hit.score:.4f} {hit.chunk_id}  [B{hit.bm25_rank or '-'} D{hit.dense_rank or '-'}]")
+        else:
+            print(f"{place}. {hit.score:.3f} {hit.chunk_id}")
         if texts:
-            print(texts[chunk_id])
+            print(texts[hit.chunk_id])
             print()
-    print(f"search {seconds*1000:.1f} ms")
+    if result.final:
+        print("files: "+", ".join(path.as_posix() for path in rank_files(result.final)))
+    stages=", ".join(f"{name} {ms:.1f}" for name,ms in result.timings.items() if name!="total")
+    print(f"search {result.timings['total']:.1f} ms ({stages})")
 
 def log_question(question:str,path:str)->None:
     if not path:#no log

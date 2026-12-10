@@ -348,7 +348,7 @@ def test_import_does_not_load_the_model_library():
     assert slow_after("import rag_fs.cli") == "[]"
 
 
-@pytest.mark.parametrize("args", [["index"], ["search", "retriever"], ["chunk"]])
+@pytest.mark.parametrize("args", [["index"], ["search", "retriever", "--mode", "bm25"], ["chunk"]])
 def test_other_commands_do_not_load_it(here, capsys, args):
     yaml_file = setup(here)
     main(["index", str(yaml_file)])
