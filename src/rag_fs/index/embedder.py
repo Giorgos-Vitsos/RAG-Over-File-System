@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 import numpy as np
 from rag_fs.config import ModelsConfig
 
@@ -50,7 +50,7 @@ class Embedder:
         else:
             device=config.device
         self.model=loader(config.embedding,device)
-        self.profile=profile_for(config.embedding,self.model.prompts)
+        self.profile=replace(profile_for(config.embedding,self.model.prompts),max_tokens=config.embedding_max_tokens)#replace cause its frozen for safety
         self.batch_size=config.batch_size
         if self.model.max_seq_length is None:
             self.model.max_seq_length=self.profile.max_tokens

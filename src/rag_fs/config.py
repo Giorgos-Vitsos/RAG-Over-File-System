@@ -81,9 +81,13 @@ class ModelsConfig:
     reranker: str = "BAAI/bge-reranker-v2-m3"
     device: str = "auto"
     batch_size: int = 8
+    embedding_max_tokens:int=2048
+    reranker_max_tokens:int=1024
     def __post_init__(self):
-        if type(self.batch_size) is not int or self.batch_size<1:
-            raise ValueError("batch_size in yaml should be an integer with value 1 or more")
+        for check in ["batch_size","embedding_max_tokens","reranker_max_tokens"]:
+            value=getattr(self,check)
+            if type(value) is not int or value<1:
+                raise ValueError(f"{check} in yaml should be an integer with value 1 or more")
 
 @dataclass(frozen=True)
 class RetrievalConfig:
